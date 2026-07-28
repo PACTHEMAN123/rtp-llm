@@ -3,7 +3,8 @@ from __future__ import annotations
 import logging
 import re
 import threading
-from typing import Any, Mapping
+from typing import Any, Dict, Mapping
+from types import SimpleNamespace
 
 import torch
 
@@ -274,3 +275,57 @@ class WeightManager:
                     )
 
             self._working_stream.synchronize()
+
+    def load_weights(self, state_dict: Dict[str, torch.Tensor]) -> None:
+        """In-process weight update, reusing the full load pipeline.
+
+        Accepts HF-format tensors (e.g. model.layers.0.self_attn.q_proj.weight)
+        and applies merge_fun (QKV/FFN fusion), process_fun (transpose),
+        convert_type (dtype), and _split (TP) — same as checkpoint loading.
+
+        CkptWeightInfo names match HF format directly, so rename_function
+        (designed for the update() path with fused names like qkv_proj) is
+        not needed here.
+
+        Missing tensors (e.g. lm_head.weight with tied embeddings) are handled
+        by returning [] from load_tensor, which lets tolerate_failed /
+        choose_available fall back to embedding.weight automatically.
+        """
+        def _load_tensor(name, data_type=torch.float16):
+            t = state_dict.get(name)
+            if t is None:
+                alt = name[len("model."):] if name.startswith("model.") else "model." + name
+                t = state_dict.get(alt)
+            return [] if t is None else [t.to(data_type)]
+
+        tensor_source = SimpleNamespace(load_tensor=_load_tensor, get_database=lambda: None)
+        config = self._weights_loader.get_load_config()
+        device_str = str(self._device)
+
+        with torch.cuda.stream(self._working_stream):
+            updated = 0
+            for layer_id in range(len(self._weight_module.layer_weights)):
+                for receptor in self._weight_module.layer_weights[layer_id]:
+                    try:
+                        processed = receptor.load(
+                            tensor_source, layer_id, device_str, config
+                        )
+                        for name, tensor in processed.items():
+                            self._weights.update_layer_weight(layer_id, name, tensor)
+                            updated += 1
+                    except Exception as e:
+                        logging.info(f"skip layer {layer_id} {receptor.name}: {e}")
+
+            for weight in self._weight_module.weights:
+                try:
+                    processed = weight.load(
+                        tensor_source, None, device_str, config
+                    )
+                    for name, tensor in processed.items():
+                        self._weights.update_global_weight(name, tensor)
+                        updated += 1
+                except Exception as e:
+                    logging.info(f"skip global {weight.name}: {e}")
+
+            self._working_stream.synchronize()
+        logging.info(f"load_weights: updated {updated} weights in-place")

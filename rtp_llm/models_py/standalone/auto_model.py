@@ -3,7 +3,7 @@ import math
 import os
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Optional
 
 import torch
 from transformers import AutoTokenizer
@@ -117,6 +117,9 @@ class AutoModel:
     @classmethod
     def from_pretrained(cls, model_path_or_name: str, **kwargs) -> "AutoModel":
         return cls(model_path_or_name, **kwargs)
+
+    def load_weights(self, state_dict: Dict[str, torch.Tensor]) -> None:
+        self.gpt_model.weight_manager.load_weights(state_dict)
 
     def _set_configs(self):
         """Set configuration structures instead of environment variables."""
