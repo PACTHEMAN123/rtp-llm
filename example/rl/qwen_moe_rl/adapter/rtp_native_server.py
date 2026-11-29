@@ -350,6 +350,8 @@ class RTPServer:
             "a"
         ) as stream:
             stream.write(json.dumps(receipt) + "\n")
+        if os.environ.get("RTP_RL_REFIT_BACKEND") == "nccl_m2n":
+            receipt["global_steps"] = result.global_step
         return TokenOutput(
             token_ids=result.token_ids,
             log_probs=result.log_probs,

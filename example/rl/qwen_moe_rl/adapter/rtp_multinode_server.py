@@ -639,7 +639,15 @@ class MultiNodeRTPServer(RTPServer):
         return result
 
 
-def launch_multinode_server(model_path, topology, node_ids, *, enable_return_routed_experts=False, vmm_sleep_level=0):
+def launch_multinode_server(
+    model_path,
+    topology,
+    node_ids,
+    *,
+    enable_return_routed_experts=False,
+    vmm_sleep_level=0,
+    rank_local_experts=False,
+):
     """Create the stable controller and local owners on an existing Ray cluster."""
     if vmm_sleep_level not in (0, 2):
         raise ValueError("RTP supports resident pause (0) and VMM sleep (2)")
@@ -653,6 +661,7 @@ def launch_multinode_server(model_path, topology, node_ids, *, enable_return_rou
     owner_class = ray.remote(num_cpus=1, num_gpus=0)(NativeNodeOwner)
     owners = []
     runtime = {"env_vars": {"RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1"}}
+    runtime["env_vars"]["RTP_RL_REFIT_BACKEND"] = "nccl_m2n" if rank_local_experts else ""
     for index, node_id in enumerate(node_ids):
         owners.append(
             owner_class.options(

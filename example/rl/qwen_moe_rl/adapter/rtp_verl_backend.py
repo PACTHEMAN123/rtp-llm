@@ -12,8 +12,10 @@ import time
 
 import ray
 import torch
+from verl.utils.distributed import initialize_global_process_group_ray
 from verl.workers.rollout.base import BaseRollout
 from verl.workers.rollout.replica import RolloutReplica
+from verl.workers.rollout.utils import ensure_async_iterator
 from rtp_native_server import (
     _audit_root,
     _base_port,
@@ -86,6 +88,7 @@ class RTPReplica(RolloutReplica):
             self.model_config.path, topology.to_dict(), node_ids,
             enable_return_routed_experts=self.config.enable_rollout_routing_replay,
             vmm_sleep_level=int(self.config.engine_kwargs.get("rtp", {}).get("sleep_level", 0)),
+            rank_local_experts=self.config.checkpoint_engine.backend == "nccl_m2n",
         )
         self.servers = [self._server_handle]
         try:
@@ -103,12 +106,17 @@ class RTPReplica(RolloutReplica):
 class RTPServerAdapter(BaseRollout):
     def __init__(self, config, model_config, device_mesh, replica_rank=-1):
         super().__init__(config, model_config, device_mesh)
-        if self.config.checkpoint_engine.backend != "naive":
+        backend = self.config.checkpoint_engine.backend
+        if backend not in {"naive", "nccl_m2n"}:
             raise NotImplementedError("colocated RTP requires the naive checkpoint engine")
         if not self.config.free_cache_engine:
             raise ValueError(
                 "RTP requires free_cache_engine=true to pause inference around training"
             )
+        if backend == "nccl_m2n":
+            if device_mesh is not None:
+                raise ValueError("RTP NCCL M2N requires a dedicated rollout TP group")
+            initialize_global_process_group_ray(backend="cpu:gloo")
         self.distributed = torch.distributed.is_initialized()
         self.global_rank = (
             torch.distributed.get_rank()
@@ -130,11 +138,14 @@ class RTPServerAdapter(BaseRollout):
         self.replica_count = layout["replica_count"]
         if replica_rank not in (-1, self.replica_rank):
             raise ValueError("explicit replica rank differs from the training layout")
-        self.tp_group = (
-            self.device_mesh["infer_tp"].get_group() if self.distributed else None
-        )
-        if self.distributed and self.device_mesh.get_local_rank("infer_tp") != self.tp_rank:
-            raise ValueError("verl mesh and RTP TP rank order disagree")
+        self.tp_group = None
+        if backend == "nccl_m2n":
+            if world != self.tp_size:
+                raise ValueError("RTP NCCL M2N requires a single complete rollout TP group")
+        elif self.distributed:
+            self.tp_group = self.device_mesh["infer_tp"].get_group()
+            if self.device_mesh.get_local_rank("infer_tp") != self.tp_rank:
+                raise ValueError("verl mesh and RTP TP rank order disagree")
         self.is_leader = self.tp_rank == 0
         checkpoint = Path(self.model_config.path)
         self.checkpoint_path = checkpoint
@@ -185,7 +196,11 @@ class RTPServerAdapter(BaseRollout):
         flag = torch.tensor(
             int(error is not None),
             dtype=torch.int32,
-            device=torch.device("cuda", torch.cuda.current_device()),
+            device=(
+                "cpu"
+                if self.distributed and self.device_mesh is None
+                else torch.device("cuda", torch.cuda.current_device())
+            ),
         )
         if self.distributed:
             torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MAX)
@@ -315,7 +330,7 @@ class RTPServerAdapter(BaseRollout):
         return proof
 
     @torch.no_grad()
-    async def update_weights(self, weights, global_steps=None, **kwargs):
+    async def update_weights(self, weights, global_steps=None, *, wire_format="named_tensors", **kwargs):
         if kwargs.get("peft_config") is not None:
             raise NotImplementedError("RTP updates full model parameters")
         _source()
@@ -323,7 +338,9 @@ class RTPServerAdapter(BaseRollout):
 
         refit_start = time.perf_counter()
         push_rpc_seconds = 0.0
-        full_sha = os.environ.get("RLLM_RTP_FULL_SHA256", "0") == "1"
+        # Full checksums assume identical tensor contents across ranks.
+        rank_local = wire_format == "rank_local_experts"
+        full_sha = not rank_local and os.environ.get("RLLM_RTP_FULL_SHA256", "0") == "1"
         control = None
         failure = None
         before = None
@@ -389,7 +406,7 @@ class RTPServerAdapter(BaseRollout):
 
         ack_bytes = 0
         # Always exhaust the collective weight iterator even on native transaction failure.
-        for name, tensor in weights:
+        async for name, tensor in ensure_async_iterator(weights):
             if failure is not None:
                 continue
             source_names = self._gather(name)
@@ -550,7 +567,7 @@ class RTPServerAdapter(BaseRollout):
             engine="rtp-llm",
             replica_rank=self.replica_rank,
             tp_size=self.tp_size,
-            source_training_ranks=self.group_ranks,
+            source_training_ranks=None if rank_local else self.group_ranks,
             global_step=finish["global_step"],
             model_version=finish["model_version"],
             before_model_version=setup["before_version"],

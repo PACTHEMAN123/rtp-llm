@@ -352,6 +352,13 @@ class WeightManager:
             for name, dtype in self._rl_source_dtypes.items()
             if name not in frozen_qsa_source_names
         }
+        stacked_experts = None
+        if os.environ.get("RTP_RL_REFIT_BACKEND") == "nccl_m2n":
+            stacked_experts = self._weights_loader.get_rl_stacked_experts(
+                source_shapes, source_dtypes
+            )
+            for name, experts in stacked_experts.items():
+                source_shapes[name] = (len(experts), *source_shapes[name][1:])
         self._rl_update = RlWeightUpdate(
             self._weights_loader,
             self._weights,
@@ -364,6 +371,7 @@ class WeightManager:
             != "0",
             source_dtypes=source_dtypes,
             frozen_qsa_source_names=frozen_qsa_source_names,
+            stacked_experts=stacked_experts,
         )
 
     def rl_push(self, name: str, metadata: bytes, timeout: float) -> None:

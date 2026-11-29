@@ -690,6 +690,58 @@ class ModelLoader:
             for group in mutable_groups:
                 group.collector.clear()
 
+    def get_rl_stacked_experts(
+        self,
+        source_shapes: Mapping[str, Tuple[int, ...]],
+        source_dtypes: Mapping[str, torch.dtype],
+    ) -> Dict[str, range]:
+        """Map stacked HF sources to the expert ranges read by this rank."""
+        load = self._load_config
+        if (
+            (load.ep_size, load.ep_rank) != (load.tp_size, load.tp_rank)
+            or load.enable_eplb
+        ):
+            raise ValueError(
+                "Rank-local RL packed experts require one expert shard per TP rank and no EPLB"
+            )
+        stacked_experts = {}
+        for layer_id in load.layer_range:
+            layer = self._model_weights_info.layer_weights[layer_id]
+            modules = [layer] if isinstance(layer, WeightModule) else layer
+            packed_weights = (
+                weight for module in modules for weight in iter_stacked_moe_weights(module)
+            )
+            for weight in packed_weights:
+                expert_num = weight.config.expert_num
+                count, remainder = divmod(expert_num, load.ep_size)
+                start = load.ep_rank * count
+                shard = range(start, start + count)
+                if (
+                    not count
+                    or remainder
+                    or tuple(load.get_selected_experts(layer_id, expert_num)) != tuple(shard)
+                ):
+                    raise ValueError(
+                        f"RTP expert mapping differs from the M2N rank layout in layer {layer_id}"
+                    )
+                for checkpoint_weight in weight.weights:
+                    name = checkpoint_weight.tensor_name(layer_id)
+                    if name not in source_shapes:
+                        continue
+                    shape = source_shapes[name]
+                    if (
+                        len(shape) != 3
+                        or shape[0] != expert_num
+                        or source_dtypes[name] != torch.bfloat16
+                    ):
+                        raise ValueError(
+                            f"Invalid packed BF16 RL source for rank-local refit: {name}, {shape}"
+                        )
+                    stacked_experts[name] = shard
+        if not stacked_experts:
+            raise ValueError("Rank-local RL packed expert refit found no eligible sources")
+        return stacked_experts
+
     def get_rl_static_target_keys(
         self, model_weights: ModelWeights
     ) -> Tuple[set[Tuple[Optional[int], str]], set[Tuple[Optional[int], str]]]:

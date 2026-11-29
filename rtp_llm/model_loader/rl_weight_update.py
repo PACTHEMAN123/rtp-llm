@@ -33,6 +33,7 @@ class RlWeightUpdate:
         borrow_singleton_sources=True,
         source_dtypes=None,
         frozen_qsa_source_names=(),
+        stacked_experts=None,
     ):
         self.loader = loader
         self.weights = weights
@@ -50,6 +51,7 @@ class RlWeightUpdate:
         self.max_buffer_bytes = max_buffer_bytes
         self.borrow_singleton_sources = bool(borrow_singleton_sources)
         self.frozen_qsa_source_names = frozenset(frozen_qsa_source_names)
+        self.stacked_experts = stacked_experts
 
         all_targets = self._live_targets()
         frozen_table_keys, frozen_meta_keys = loader.get_rl_static_target_keys(weights)
@@ -199,6 +201,7 @@ class RlWeightUpdate:
                     max_buffer_bytes=self.max_buffer_bytes,
                     borrow_singleton_sources=self.borrow_singleton_sources,
                     frozen_qsa_source_names=self.frozen_qsa_source_names,
+                    **({"stacked_experts": self.stacked_experts} if self.stacked_experts is not None else {}),
                 ):
                     key = (layer, name)
                     if key in self.applied or key not in self.targets:
