@@ -133,6 +133,9 @@ class RTPServerAdapter(BaseRollout):
         )
         self.tp_rank = layout["tp_rank"]
         self.tp_size = layout["tp_size"]
+        # Each standalone TP group starts distributed ranks at zero.
+        if backend == "nccl_m2n" and replica_rank >= 0:
+            layout["replica_rank"] = replica_rank
         self.replica_rank = layout["replica_rank"]
         self.group_ranks = layout["group_ranks"]
         self.replica_count = layout["replica_count"]
@@ -166,8 +169,9 @@ class RTPServerAdapter(BaseRollout):
         self._last_sync_step = None
         self._last_sync_version = None
         self._unacknowledged_ipc = []
+        audit_rank = self.replica_rank * self.tp_size + self.tp_rank
         _write_json(
-            _audit_root() / f"rtp_worker_layout_rank{self.global_rank}.json",
+            _audit_root() / f"rtp_worker_layout_rank{audit_rank}.json",
             dict(
                 layout,
                 global_rank=self.global_rank,
